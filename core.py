@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -247,6 +248,107 @@ def render_srt(cues: Iterable[Cue], include_bom: bool = True) -> str:
         f"{cue.index}\n{cue.timestamp_line}\n{cue.text}" for cue in cues
     ) + "\n"
     return ("\ufeff" + body) if include_bom else body
+
+
+def _word_boundaries(text: str) -> list[int]:
+    """Character offsets right after a space or sentence-ending punctuation, plus both ends."""
+    boundaries = {0, len(text)}
+    for match in re.finditer(r"\s+", text):
+        boundaries.add(match.end())
+    for match in re.finditer(r"[.!?][\"'\]\)]*\s+", text):
+        boundaries.add(match.end())
+    return sorted(boundaries)
+
+def _snap_to_word_boundary(position: int, boundaries: list[int]) -> int:
+    """Nudge a raw character offset to the nearest available word boundary."""
+    idx = bisect.bisect_left(boundaries, position)
+    candidates = boundaries[max(0, idx - 1) : idx + 1]
+    return min(candidates, key=lambda boundary: abs(boundary - position))
+
+
+def split_translation_by_cue_lengths(translated_text: str, cue_lengths: list[int]) -> list[str]:
+    """
+    Redistribute a paragraph translation back across the original cues.
+
+    Boundaries are placed proportionally to each cue's share of the source
+    character count, then snapped to the nearest word break in the translated
+    text. This can't guarantee a translated sentence lands in the "matching"
+    cue — only whole-paragraph translation gives good quality, and that means
+    English/Chinese sentence order can drift a little between cues.
+    """
+    total_length = sum(cue_lengths)
+    if total_length == 0:
+        return ["" for _ in cue_lengths]
+
+    boundaries = _word_boundaries(translated_text)
+    translated_length = len(translated_text)
+
+    raw_boundaries = [0]
+    running = 0
+    for length in cue_lengths:
+        running += length
+        raw_boundaries.append(round(running / total_length * translated_length))
+    raw_boundaries[-1] = translated_length
+
+    snapped = [0]
+    for boundary in raw_boundaries[1:-1]:
+        snapped.append(max(_snap_to_word_boundary(boundary, boundaries), snapped[-1]))
+    snapped.append(translated_length)
+
+    return [translated_text[snapped[i] : snapped[i + 1]].strip() for i in range(len(cue_lengths))]
+
+
+def translate_cue_texts(texts: list[str], deepl_api_key: str, target_lang: str = "en") -> list[str]:
+    """
+    Translate cue texts to target_lang via the DeepL API.
+
+    DeepL gives noticeably better handling of colloquial/dialectal Chinese
+    (e.g. Taiwanese Mandarin idioms) than free unofficial Google Translate
+    endpoints, which tend to translate word-for-word and miss idioms.
+
+    The cues are joined and translated as a single paragraph rather than one
+    request per cue: translating short fragments in isolation loses the
+    surrounding sentence context and produces noticeably worse translations.
+    The paragraph translation is then split back across cues proportionally
+    (see split_translation_by_cue_lengths).
+    """
+    import requests
+
+    if not deepl_api_key or not deepl_api_key.strip():
+        raise ValueError("請輸入 DeepL API 金鑰才能產生英文翻譯。")
+
+    cue_lengths = [len(text) for text in texts]
+    if sum(cue_lengths) == 0:
+        return ["" for _ in texts]
+
+    full_text = " ".join(text.strip() for text in texts if text.strip())
+    api_key = deepl_api_key.strip()
+
+    # DeepL free-tier keys conventionally end with ":fx" and must hit the
+    # api-free.deepl.com endpoint rather than the paid api.deepl.com one.
+    # We call the API directly with header-based auth rather than going
+    # through deep_translator, whose DeeplTranslator still authenticates via
+    # a legacy `auth_key` query parameter that DeepL discontinued in favor
+    # of the Authorization header, causing every request to be rejected.
+    base_url = "https://api-free.deepl.com" if api_key.endswith(":fx") else "https://api.deepl.com"
+
+    try:
+        response = requests.post(
+            f"{base_url}/v2/translate",
+            headers={"Authorization": f"DeepL-Auth-Key {api_key}"},
+            data={
+                "text": full_text,
+                "source_lang": "ZH",
+                "target_lang": target_lang.upper(),
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+        translated_text = response.json()["translations"][0]["text"]
+    except Exception as exc:
+        raise ValueError(f"英文翻譯失敗，請確認 DeepL API 金鑰與網路連線後再試一次。({exc})") from exc
+
+    return split_translation_by_cue_lengths(translated_text, cue_lengths)
 
 
 def timestamp_parts(timestamp_line: str) -> tuple[str, str]:
