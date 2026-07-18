@@ -23,14 +23,14 @@
 
 ```bash
 cd capcut_srt_fitter
-python -m venv .venv
+python3 -m venv .venv
 ```
 
 macOS / Linux：
 
 ```bash
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt (optional)
 streamlit run app.py
 ```
 
