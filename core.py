@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import bisect
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -251,37 +250,52 @@ def render_srt(cues: Iterable[Cue], include_bom: bool = True) -> str:
 
 
 def _word_boundaries(text: str) -> list[int]:
-    """Character offsets right after a space or sentence-ending punctuation, plus both ends."""
+    """Character offsets right after a space, plus both ends."""
     boundaries = {0, len(text)}
     for match in re.finditer(r"\s+", text):
         boundaries.add(match.end())
-    for match in re.finditer(r"[.!?][\"'\]\)]*\s+", text):
-        boundaries.add(match.end())
     return sorted(boundaries)
 
-def _snap_to_word_boundary(position: int, boundaries: list[int]) -> int:
-    """Nudge a raw character offset to the nearest available word boundary."""
-    idx = bisect.bisect_left(boundaries, position)
-    candidates = boundaries[max(0, idx - 1) : idx + 1]
-    return min(candidates, key=lambda boundary: abs(boundary - position))
+
+_TRIVIAL_FRAGMENT_MAX_CHARS = 5
 
 
-def split_translation_by_cue_lengths(translated_text: str, cue_lengths: list[int]) -> list[str]:
+def _is_trivial_fragment(piece: str) -> bool:
+    """A single short word left dangling next to punctuation, e.g. "so," or "yet."."""
+    core = piece.strip(" ,;:.!?\"'()[]{}—–-")
+    return bool(core) and " " not in core and len(core) <= _TRIVIAL_FRAGMENT_MAX_CHARS
+
+
+def split_translation_by_cue_lengths(
+    translated_text: str, cue_lengths: list[int], max_chars_per_cue: int = 16
+) -> list[str]:
     """
     Redistribute a paragraph translation back across the original cues.
 
-    Boundaries are placed proportionally to each cue's share of the source
-    character count, then snapped to the nearest word break in the translated
-    text. This can't guarantee a translated sentence lands in the "matching"
-    cue — only whole-paragraph translation gives good quality, and that means
-    English/Chinese sentence order can drift a little between cues.
+    Each cue's share of the translation is placed proportionally to its share
+    of the source character count, then snapped to the nearest word boundary
+    that keeps the cue at or under max_chars_per_cue characters. Capping cue
+    length this way keeps captions short and prevents one cue from absorbing
+    an entire clause while its neighbor gets almost nothing (which is what
+    plain sentence/clause-boundary snapping was prone to). Whenever a cue has
+    source text but no word boundary falls inside its budget, the cut is
+    forced at the budget limit instead of leaving the cue empty.
+
+    Chinese routinely expands 2-4x in English character count, so a strict
+    per-cue cap can't always keep pace — if it were enforced everywhere, any
+    shortfall would snowball and dump the entire backlog onto the last cue.
+    Instead, each cue's budget expands only as much as needed so the
+    remaining cues can still fit the remaining text at roughly max_chars_per_cue
+    each, spreading unavoidable overflow evenly across the tail rather than
+    concentrating it in one cue.
     """
     total_length = sum(cue_lengths)
     if total_length == 0:
         return ["" for _ in cue_lengths]
 
-    boundaries = _word_boundaries(translated_text)
+    word_boundaries = _word_boundaries(translated_text)
     translated_length = len(translated_text)
+    num_cues = len(cue_lengths)
 
     raw_boundaries = [0]
     running = 0
@@ -291,8 +305,34 @@ def split_translation_by_cue_lengths(translated_text: str, cue_lengths: list[int
     raw_boundaries[-1] = translated_length
 
     snapped = [0]
-    for boundary in raw_boundaries[1:-1]:
-        snapped.append(max(_snap_to_word_boundary(boundary, boundaries), snapped[-1]))
+    for cue_index, target in enumerate(raw_boundaries[1:-1]):
+        remaining_cues = num_cues - cue_index
+        remaining_length = translated_length - snapped[-1]
+        fair_share_cap = -(-remaining_length // remaining_cues)  # ceil division
+        effective_cap = max(max_chars_per_cue, fair_share_cap)
+
+        budget_limit = snapped[-1] + effective_cap
+        capped_target = min(target, budget_limit)
+
+        candidates = [b for b in word_boundaries if snapped[-1] < b <= budget_limit]
+        # Skip candidates that would leave this cue as just a short word
+        # dangling next to punctuation (e.g. "so," or "yet.") — extend past
+        # it to the next boundary instead, so it reads with its neighbor
+        # rather than as its own choppy fragment.
+        non_trivial_candidates = [
+            b for b in candidates if not _is_trivial_fragment(translated_text[snapped[-1] : b])
+        ]
+        usable_candidates = non_trivial_candidates or candidates
+        if usable_candidates:
+            snapped_boundary = min(usable_candidates, key=lambda b: abs(b - capped_target))
+        elif cue_lengths[cue_index] > 0:
+            # No word boundary fits the budget; hard-cut so a non-empty
+            # source cue still gets some translation.
+            snapped_boundary = min(budget_limit, translated_length)
+        else:
+            snapped_boundary = snapped[-1]
+
+        snapped.append(snapped_boundary)
     snapped.append(translated_length)
 
     return [translated_text[snapped[i] : snapped[i + 1]].strip() for i in range(len(cue_lengths))]
@@ -309,8 +349,8 @@ def translate_cue_texts(texts: list[str], deepl_api_key: str, target_lang: str =
     The cues are joined and translated as a single paragraph rather than one
     request per cue: translating short fragments in isolation loses the
     surrounding sentence context and produces noticeably worse translations.
-    The paragraph translation is then split back across cues proportionally
-    (see split_translation_by_cue_lengths).
+    The paragraph translation is then split back across cues proportionally,
+    capped at a short per-cue length (see split_translation_by_cue_lengths).
     """
     import requests
 
